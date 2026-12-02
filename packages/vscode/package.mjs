@@ -44,9 +44,11 @@ async function packageTarget(target) {
     vsceArgs.push('--target', target);
   }
 
-  const { stdout, stderr } = await execFileAsync('npx', vsceArgs, {
+  const npxCmd = process.platform === 'win32' ? 'npx.cmd' : 'npx';
+  const { stdout, stderr } = await execFileAsync(npxCmd, vsceArgs, {
     cwd: __dirname,
     env: process.env,
+    shell: process.platform === 'win32',
   });
   if (stdout) console.log(stdout.trim());
   if (stderr) console.error(stderr.trim());
