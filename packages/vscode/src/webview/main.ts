@@ -156,87 +156,122 @@ function hideOverlay() {
  */
 let sheetUpdateTimer: ReturnType<typeof setTimeout> | null = null;
 let sheetRequestSerial = 0;
+let lastSheetTextKey = '';
+let pageTextObserver: IntersectionObserver | null = null;
+const observedPageFrames = new WeakSet<HTMLElement>();
+
+function loadPageTextLayer(frame: HTMLElement) {
+  if (!viewer || !renderer || !viewer.view) return;
+  const currentView = viewer.view;
+  const pageIndex = Number(frame.dataset.bdfPage);
+  if (isNaN(pageIndex) || frame.querySelector('.bdfTextLayer') || frame.dataset.bdfTextLoading === '1') return;
+  frame.dataset.bdfTextLoading = '1';
+
+  const viewId = currentView.id;
+  const zoom = currentZoom;
+  renderer.content(viewId, pageIndex).then((content) => {
+    delete frame.dataset.bdfTextLoading;
+    if (!frame.isConnected || frame.querySelector('.bdfTextLayer') || viewer?.view?.id !== viewId) return;
+    const layer = buildTextLayer(content, zoom);
+    frame.appendChild(layer);
+  }).catch((e) => {
+    delete frame.dataset.bdfTextLoading;
+    console.warn('Text layer loading failed for page', pageIndex, e);
+  });
+}
+
+function updateSheetTextLayer() {
+  if (!viewer || !renderer || !viewer.view || viewer.view.kind !== 'sheet') return;
+  const currentView = viewer.view;
+  const spacer = viewer.stage.firstElementChild as HTMLElement | null;
+  if (!spacer) return;
+
+  let sheetLayerHost = spacer.querySelector<HTMLElement>(':scope > .bdfSheetTextHost');
+  if (!sheetLayerHost) {
+    sheetLayerHost = document.createElement('div');
+    sheetLayerHost.className = 'bdfSheetTextHost';
+    // z-index を指定しないことで新しいスタッキングコンテキストを作らず、子要素 .bdfTextLayer の mix-blend-mode: multiply が背面 Canvas と直接合成されるようにする
+    sheetLayerHost.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none;';
+    spacer.appendChild(sheetLayerHost);
+    lastSheetTextKey = '';
+  }
+
+  const width = viewer.stage.clientWidth;
+  const height = viewer.stage.clientHeight;
+  if (width <= 0 || height <= 0) return;
+
+  const vp = {
+    x: Math.max(0, (viewer.stage.scrollLeft / currentZoom) - 200),
+    y: Math.max(0, (viewer.stage.scrollTop / currentZoom) - 200),
+    w: (width / currentZoom) + 400,
+    h: (height / currentZoom) + 400
+  };
+
+  // sheetContent の結果は交差するタイル集合のみで決まるため、同じタイル集合なら再取得・再構築しない
+  const tile = currentView.tile || 2048;
+  const tx0 = Math.max(0, Math.floor(vp.x / tile));
+  const ty0 = Math.max(0, Math.floor(vp.y / tile));
+  const tx1 = Math.floor((vp.x + vp.w - 1e-6) / tile);
+  const ty1 = Math.floor((vp.y + vp.h - 1e-6) / tile);
+  const tiles = currentView.tiles ?? {};
+  const activeTiles: string[] = [];
+  for (let ty = ty0; ty <= ty1; ty++) {
+    for (let tx = tx0; tx <= tx1; tx++) {
+      const k = `${tx},${ty}`;
+      if (tiles[k]) activeTiles.push(k);
+    }
+  }
+  const textKey = `${currentView.id}|${currentZoom}|${activeTiles.join(';')}`;
+  if (textKey === lastSheetTextKey && sheetLayerHost.childElementCount > 0) return;
+
+  const rowsCount = currentView.rows?.reduce((s, [c]) => s + c, 0) || 1000;
+  const colsCount = currentView.cols?.reduce((s, [c]) => s + c, 0) || 100;
+  const sheetMeta = { rows: rowsCount, cols: colsCount };
+  const reqId = ++sheetRequestSerial;
+  const hostRef = sheetLayerHost;
+
+  renderer.sheetContent(currentView.id, vp).then((content) => {
+    if (reqId !== sheetRequestSerial || !hostRef.isConnected) return;
+    const layer = buildTextLayer(content, currentZoom, {
+      sheet: sheetMeta,
+      selectable: true
+    });
+    layer.style.position = 'absolute';
+    layer.style.inset = '0';
+    hostRef.replaceChildren(layer);
+    lastSheetTextKey = textKey;
+  }).catch((e) => {
+    console.warn('Sheet content load failed:', e);
+  });
+}
+
+function scheduleSheetTextUpdate(delayMs: number) {
+  if (sheetUpdateTimer) clearTimeout(sheetUpdateTimer);
+  sheetUpdateTimer = setTimeout(updateSheetTextLayer, delayMs);
+}
 
 function attachTextLayers() {
   if (!viewer || !renderer || !viewer.view) return;
   const currentView = viewer.view;
 
-  // 1. 通常ページ (fixed / flow / pages)
+  // 1. 通常ページ (fixed / flow / pages): 表示領域付近のページのみ遅延ロード
   const pageFrames = viewer.stage.querySelectorAll<HTMLElement>('[data-bdf-page]');
-  pageFrames.forEach((frame) => {
-    const pageIndex = Number(frame.dataset.bdfPage);
-    if (isNaN(pageIndex) || frame.querySelector('.bdfTextLayer') || frame.dataset.bdfTextLoading === '1') return;
-    frame.dataset.bdfTextLoading = '1';
-
-    renderer!.content(currentView.id, pageIndex).then((content) => {
-      delete frame.dataset.bdfTextLoading;
-      if (!frame.isConnected || frame.querySelector('.bdfTextLayer')) return;
-      const layer = buildTextLayer(content, currentZoom);
-      frame.appendChild(layer);
-    }).catch((e) => {
-      delete frame.dataset.bdfTextLoading;
-      console.warn('Text layer loading failed for page', pageIndex, e);
+  if (pageFrames.length > 0 && pageTextObserver) {
+    pageFrames.forEach((frame) => {
+      if (!observedPageFrames.has(frame)) {
+        observedPageFrames.add(frame);
+        pageTextObserver!.observe(frame);
+      }
     });
-  });
+  }
 
   // 2. スプレッドシート (sheet)
   if (currentView.kind === 'sheet') {
-    const spacer = viewer.stage.firstElementChild as HTMLElement;
-    if (spacer) {
-      let sheetLayerHost = spacer.querySelector<HTMLElement>(':scope > .bdfSheetTextHost');
-      if (!sheetLayerHost) {
-        sheetLayerHost = document.createElement('div');
-        sheetLayerHost.className = 'bdfSheetTextHost';
-        // z-index を指定しないことで新しいスタッキングコンテキストを作らず、子要素 .bdfTextLayer の mix-blend-mode: multiply が背面 Canvas と直接合成されるようにする
-        sheetLayerHost.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none;';
-        spacer.appendChild(sheetLayerHost);
-      }
-
-      const updateSheetText = () => {
-        if (!viewer || !viewer.view || viewer.view.id !== currentView.id) return;
-        const width = viewer.stage.clientWidth;
-        const height = viewer.stage.clientHeight;
-        if (width <= 0 || height <= 0) return;
-
-        const vp = {
-          x: Math.max(0, (viewer.stage.scrollLeft / currentZoom) - 200),
-          y: Math.max(0, (viewer.stage.scrollTop / currentZoom) - 200),
-          w: (width / currentZoom) + 400,
-          h: (height / currentZoom) + 400
-        };
-
-        const rowsCount = currentView.rows?.reduce((s, [c]) => s + c, 0) || 1000;
-        const colsCount = currentView.cols?.reduce((s, [c]) => s + c, 0) || 100;
-        const sheetMeta = { rows: rowsCount, cols: colsCount };
-        const reqId = ++sheetRequestSerial;
-
-        renderer!.sheetContent(currentView.id, vp).then((content) => {
-          if (reqId !== sheetRequestSerial || !sheetLayerHost?.isConnected) return;
-          const layer = buildTextLayer(content, currentZoom, {
-            sheet: sheetMeta,
-            selectable: true
-          });
-          layer.style.position = 'absolute';
-          layer.style.inset = '0';
-          sheetLayerHost.replaceChildren(layer);
-        }).catch((e) => {
-          console.warn('Sheet content load failed:', e);
-        });
-      };
-
-      if (sheetUpdateTimer) clearTimeout(sheetUpdateTimer);
-      sheetUpdateTimer = setTimeout(updateSheetText, 50);
-
-      viewer.stage.onscroll = () => {
-        (viewer as any).scheduleSheet?.();
-        if (sheetUpdateTimer) clearTimeout(sheetUpdateTimer);
-        sheetUpdateTimer = setTimeout(updateSheetText, 100);
-      };
-    }
+    scheduleSheetTextUpdate(50);
   }
 }
 
-async function initViewer(): Promise<Viewer> {
+async function initViewer(initialLayout?: PageLayout, initialZoom?: number): Promise<Viewer> {
   if (viewer) return viewer;
 
   try {
@@ -252,9 +287,22 @@ async function initViewer(): Promise<Viewer> {
 
     viewer = new Viewer(hostElement, {
       renderer,
-      layout: (layoutSelect.value as PageLayout) || 'single',
-      zoom: currentZoom
+      layout: initialLayout || (layoutSelect.value as PageLayout) || 'single',
+      zoom: initialZoom ?? currentZoom
     });
+
+    pageTextObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            const frame = entry.target as HTMLElement;
+            loadPageTextLayer(frame);
+            pageTextObserver?.unobserve(frame);
+          }
+        }
+      },
+      { root: viewer.stage, rootMargin: '600px' }
+    );
 
     // コピーハンドラーを登録（Ctrl+C / Cmd+C でテキストコピー可能）
     installCopyHandler(document.body);
@@ -280,6 +328,13 @@ async function initViewer(): Promise<Viewer> {
       attachTextLayers();
     });
     mutationObserver.observe(viewer.stage, { childList: true });
+
+    // スプレッドシートのスクロール時にテキストレイヤーを追従更新する（Viewer の stage.onscroll は上書きしない）
+    viewer.stage.addEventListener('scroll', () => {
+      if (viewer?.view?.kind === 'sheet') {
+        scheduleSheetTextUpdate(300);
+      }
+    }, { passive: true });
 
     return viewer;
   } catch (err: any) {
@@ -331,19 +386,11 @@ function updateViewsAndPages() {
   }
 }
 
-function setZoom(zoom: number) {
-  currentZoom = Math.max(0.2, Math.min(5.0, zoom));
-  if (isTextMode) {
-    textViewer.style.setProperty('--bdf-text-font-size', `${Math.round(13 * currentZoom)}px`);
-  } else {
-    if (!viewer) return;
-    viewer.setZoom(currentZoom);
-  }
-
-  const pct = Math.round(currentZoom * 100);
+function syncZoomSelect(zoom: number) {
+  const pct = Math.round(zoom * 100);
   let matched = false;
   for (let i = 0; i < zoomSelect.options.length; i++) {
-    if (zoomSelect.options[i].value === String(currentZoom)) {
+    if (zoomSelect.options[i].value === String(zoom)) {
       zoomSelect.selectedIndex = i;
       matched = true;
       break;
@@ -356,11 +403,22 @@ function setZoom(zoom: number) {
       customOpt.setAttribute('data-custom', 'true');
       zoomSelect.appendChild(customOpt);
     }
-    customOpt.value = String(currentZoom);
+    customOpt.value = String(zoom);
     customOpt.textContent = `${pct}%`;
     customOpt.selected = true;
   }
+}
 
+function setZoom(zoom: number) {
+  currentZoom = Math.max(0.2, Math.min(5.0, zoom));
+  if (isTextMode) {
+    textViewer.style.setProperty('--bdf-text-font-size', `${Math.round(13 * currentZoom)}px`);
+  } else {
+    if (!viewer) return;
+    viewer.setZoom(currentZoom);
+  }
+
+  syncZoomSelect(currentZoom);
   setTimeout(attachTextLayers, 100);
 }
 
@@ -526,12 +584,22 @@ function closeTextFind() {
   focusViewer();
 }
 
+let textFindTimer: ReturnType<typeof setTimeout> | null = null;
+
 textFindInput.addEventListener('input', (e) => {
   if (!(e as InputEvent).isComposing) {
-    runTextFind(textFindInput.value);
+    if (textFindTimer) clearTimeout(textFindTimer);
+    textFindTimer = setTimeout(() => {
+      textFindTimer = null;
+      runTextFind(textFindInput.value);
+    }, 80);
   }
 });
 textFindInput.addEventListener('compositionend', () => {
+  if (textFindTimer) {
+    clearTimeout(textFindTimer);
+    textFindTimer = null;
+  }
   runTextFind(textFindInput.value);
 });
 textFindPrevBtn.addEventListener('click', () => selectTextHit(textHitIndex - 1));
@@ -678,15 +746,33 @@ window.addEventListener('message', async (event: MessageEvent<HostToWebviewMessa
         }
         setTextMode(false);
         showLoading('Preparing document view...');
-        const v = await initViewer();
-        if (msg.defaultLayout && ['single', 'spread', 'continuous'].includes(msg.defaultLayout)) {
-          layoutSelect.value = msg.defaultLayout;
-          v.setLayout(msg.defaultLayout as PageLayout);
+        const targetLayout =
+          msg.defaultLayout && ['single', 'spread', 'continuous'].includes(msg.defaultLayout)
+            ? (msg.defaultLayout as PageLayout)
+            : undefined;
+        const targetZoom =
+          typeof msg.defaultZoom === 'number' && msg.defaultZoom > 0 ? msg.defaultZoom : undefined;
+        if (targetLayout) {
+          layoutSelect.value = targetLayout;
         }
-        if (typeof msg.defaultZoom === 'number' && msg.defaultZoom > 0) {
-          setZoom(msg.defaultZoom);
+        const hadViewer = viewer !== null;
+        const v = await initViewer(targetLayout, targetZoom);
+        if (targetZoom !== undefined) {
+          currentZoom = Math.max(0.2, Math.min(5.0, targetZoom));
         }
+        lastSheetTextKey = '';
         await v.open({ kind: 'buffer', buffer: msg.buffer });
+        if (hadViewer) {
+          if (targetLayout && v.pageLayout !== targetLayout) {
+            v.setLayout(targetLayout);
+          }
+          if (targetZoom !== undefined) {
+            setZoom(targetZoom);
+          }
+        } else if (targetZoom !== undefined) {
+          // ツールバーのズーム表示のみ同期（initViewer で既に適用済みのため再描画しない）
+          syncZoomSelect(currentZoom);
+        }
         currentPage = 0;
         pageInput.value = '1';
         updateViewsAndPages();
@@ -709,7 +795,7 @@ window.addEventListener('keydown', (e) => {
     openTextFind();
     return;
   }
-  if (e.key === 'Escape') {
+  if (e.key === 'Escape' && !e.defaultPrevented) {
     e.preventDefault();
     vscode.postMessage({ type: 'close' });
   }

@@ -10,6 +10,9 @@ import type { HostToWebviewMessage, WebviewToHostMessage } from './types.js';
 export class PreviewController implements vscode.Disposable {
   private currentPassword?: string;
   private readonly disposables: vscode.Disposable[] = [];
+  private activeLoadCts?: vscode.CancellationTokenSource;
+  private reloadTimer?: ReturnType<typeof setTimeout>;
+  private loadSerial = 0;
 
   constructor(
     private readonly webviewPanel: vscode.WebviewPanel,
@@ -39,7 +42,26 @@ export class PreviewController implements vscode.Disposable {
     this.webviewPanel.webview.postMessage(msg);
   }
 
+  public scheduleReload(delayMs = 150): void {
+    if (this.reloadTimer) clearTimeout(this.reloadTimer);
+    this.reloadTimer = setTimeout(() => {
+      this.reloadTimer = undefined;
+      void this.loadAndSend();
+    }, delayMs);
+  }
+
   public async loadAndSend(retryPassword = false): Promise<void> {
+    if (this.reloadTimer) {
+      clearTimeout(this.reloadTimer);
+      this.reloadTimer = undefined;
+    }
+    this.activeLoadCts?.cancel();
+    this.activeLoadCts?.dispose();
+    const cts = new vscode.CancellationTokenSource();
+    this.activeLoadCts = cts;
+    const outerSub = this.token?.onCancellationRequested(() => cts.cancel());
+    const serial = ++this.loadSerial;
+
     const fileName = path.basename(this.uri.fsPath);
     this.post({
       type: 'loading',
@@ -48,7 +70,8 @@ export class PreviewController implements vscode.Disposable {
     });
 
     try {
-      const result = await this.converter.loadOrConvert(this.uri, this.currentPassword, this.token);
+      const result = await this.converter.loadOrConvert(this.uri, this.currentPassword, cts.token);
+      if (serial !== this.loadSerial || cts.token.isCancellationRequested) return;
       const cfg = vscode.workspace.getConfiguration('bdf');
 
       if (result.kind === 'text') {
@@ -66,9 +89,18 @@ export class PreviewController implements vscode.Disposable {
         const theme = getThemeForExtension(this.uri.fsPath);
         const defaultLayout = cfg.get<string>('defaultLayout', 'single');
         const defaultZoom = cfg.get<number>('defaultZoom', 1.0);
+        const buf =
+          result.data.byteOffset === 0 &&
+          result.data.byteLength === result.data.buffer.byteLength &&
+          result.data.buffer instanceof ArrayBuffer
+            ? result.data.buffer
+            : (result.data.buffer.slice(
+                result.data.byteOffset,
+                result.data.byteOffset + result.data.byteLength
+              ) as ArrayBuffer);
         this.post({
           type: 'open',
-          buffer: new Uint8Array(result.data).buffer,
+          buffer: buf,
           filename: fileName,
           theme,
           defaultLayout,
@@ -80,6 +112,13 @@ export class PreviewController implements vscode.Disposable {
         this.post({ type: 'focus' });
       }
     } catch (err: any) {
+      if (
+        serial !== this.loadSerial ||
+        cts.token.isCancellationRequested ||
+        err instanceof vscode.CancellationError
+      ) {
+        return;
+      }
       if (err instanceof PasswordRequiredError || err.name === 'PasswordRequiredError') {
         const prompt = retryPassword
           ? 'Incorrect password. Please try again:'
@@ -92,6 +131,12 @@ export class PreviewController implements vscode.Disposable {
         type: 'error',
         message: err?.message || String(err)
       });
+    } finally {
+      outerSub?.dispose();
+      if (this.activeLoadCts === cts) {
+        this.activeLoadCts = undefined;
+      }
+      cts.dispose();
     }
   }
 
@@ -130,6 +175,13 @@ export class PreviewController implements vscode.Disposable {
   }
 
   public dispose(): void {
+    if (this.reloadTimer) {
+      clearTimeout(this.reloadTimer);
+      this.reloadTimer = undefined;
+    }
+    this.activeLoadCts?.cancel();
+    this.activeLoadCts?.dispose();
+    this.activeLoadCts = undefined;
     while (this.disposables.length > 0) {
       this.disposables.pop()?.dispose();
     }

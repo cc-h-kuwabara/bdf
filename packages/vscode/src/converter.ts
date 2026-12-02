@@ -4,11 +4,21 @@ import * as fs from 'fs';
 import * as os from 'os';
 import { execFile, spawn } from 'child_process';
 import { promisify } from 'util';
+import { SUPPORTED_EXTENSIONS } from './associationManager.js';
 
 const execFileAsync = promisify(execFile);
 
 const MAX_TEXT_PREVIEW_BYTES = 5 * 1024 * 1024; // 5 MiB
 const MAX_HEX_DUMP_BYTES = 128 * 1024; // 128 KiB
+const MAX_CONVERSION_CACHE_BYTES = 32 * 1024 * 1024; // 32 MiB
+const MAX_CONVERSION_CACHE_ENTRIES = 8;
+
+const CONVERTIBLE_EXTS = new Set(SUPPORTED_EXTENSIONS.map((item) => `.${item.ext}`));
+const DATA_TABLE_EXTS = new Set([
+  '.xlsx', '.xlsm', '.xltx', '.xltm',
+  '.pptx', '.pptm', '.ppsx', '.ppsm', '.potx', '.potm',
+  '.parquet', '.parq', '.pqt'
+]);
 
 export type LoadResult =
   | { kind: 'bdf'; data: Uint8Array }
@@ -23,8 +33,41 @@ export type LoadResult =
 
 export class BdfConverter {
   private static binaryPathCache: string | null = null;
+  private static conversionCache = new Map<string, Uint8Array>();
+  private static conversionCacheBytes = 0;
 
   constructor(private readonly context: vscode.ExtensionContext) {}
+
+  private static getCachedBdf(key: string): Uint8Array | undefined {
+    const hit = BdfConverter.conversionCache.get(key);
+    if (!hit) return undefined;
+    // Refresh LRU order
+    BdfConverter.conversionCache.delete(key);
+    BdfConverter.conversionCache.set(key, hit);
+    return hit;
+  }
+
+  private static setCachedBdf(key: string, data: Uint8Array): void {
+    if (data.byteLength > MAX_CONVERSION_CACHE_BYTES) return;
+    const prev = BdfConverter.conversionCache.get(key);
+    if (prev) {
+      BdfConverter.conversionCacheBytes -= prev.byteLength;
+      BdfConverter.conversionCache.delete(key);
+    }
+    BdfConverter.conversionCache.set(key, data);
+    BdfConverter.conversionCacheBytes += data.byteLength;
+    while (
+      (BdfConverter.conversionCacheBytes > MAX_CONVERSION_CACHE_BYTES ||
+        BdfConverter.conversionCache.size > MAX_CONVERSION_CACHE_ENTRIES) &&
+      BdfConverter.conversionCache.size > 1
+    ) {
+      const oldestKey = BdfConverter.conversionCache.keys().next().value;
+      if (!oldestKey) break;
+      const oldest = BdfConverter.conversionCache.get(oldestKey)!;
+      BdfConverter.conversionCache.delete(oldestKey);
+      BdfConverter.conversionCacheBytes -= oldest.byteLength;
+    }
+  }
 
   /**
    * bdfコマンドまたはgo実行コマンドを検出する
@@ -128,17 +171,40 @@ export class BdfConverter {
       return { kind: 'bdf', data };
     }
 
+    // 非対応拡張子は bdf プロセスを起動せず即座にテキスト / 16進ダンプへフォールバック
+    if (ext && !CONVERTIBLE_EXTS.has(ext)) {
+      const fallback = await this.tryReadFallback(fileUri);
+      if (fallback) {
+        return fallback;
+      }
+    }
+
+    // 未変更ファイルの再プレビューを高速化するためのインメモリ LRU キャッシュ
+    let cacheKey: string | undefined;
+    try {
+      const st = await fs.promises.stat(filePath);
+      cacheKey = `${filePath}|${st.mtimeMs}|${st.size}|${password ?? ''}`;
+      const cached = BdfConverter.getCachedBdf(cacheKey);
+      if (cached) {
+        return { kind: 'bdf', data: cached };
+      }
+    } catch {
+      // stat に失敗した場合はキャッシュを使わずに続行
+    }
+
     // 一時出力ファイルパスを生成
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bdf-preview-'));
     const tempOutFile = path.join(tempDir, 'output.bdf');
 
     try {
       const { command, args } = await this.findBdfCommand();
-      const paramArgs: string[] = [];
+      const paramArgs: string[] = ['-q', '-compression', 'fast', '-images', 'keep'];
       if (['.dxf', '.sxf', '.p21', '.p2z', '.sfc'].includes(ext)) {
         paramArgs.push('-param', 'background=light');
       } else if (ext === '.jww') {
         paramArgs.push('-param', 'colors=print');
+      } else if (DATA_TABLE_EXTS.has(ext)) {
+        paramArgs.push('-param', 'data=none');
       }
       const fullArgs = [...args, 'generate', ...paramArgs, filePath, tempOutFile];
 
@@ -201,7 +267,11 @@ export class BdfConverter {
       }
 
       const buffer = await fs.promises.readFile(tempOutFile);
-      return { kind: 'bdf', data: new Uint8Array(buffer) };
+      const data = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+      if (cacheKey) {
+        BdfConverter.setCachedBdf(cacheKey, data);
+      }
+      return { kind: 'bdf', data };
     } catch (err) {
       if (err instanceof PasswordRequiredError || err instanceof vscode.CancellationError) {
         throw err;

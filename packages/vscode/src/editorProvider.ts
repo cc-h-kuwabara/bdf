@@ -76,7 +76,7 @@ export class BdfCustomEditorProvider implements vscode.CustomReadonlyEditorProvi
     webview.html = getWebviewContent(webview, this.context.extensionUri, fileName);
 
     const controller = new PreviewController(webviewPanel, document.uri, this.converter, token);
-    const changeSub = document.onDidChange(() => controller.loadAndSend());
+    const changeSub = document.onDidChange(() => controller.scheduleReload());
 
     webviewPanel.onDidDispose(() => {
       changeSub.dispose();

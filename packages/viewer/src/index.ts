@@ -435,6 +435,7 @@ export class Viewer extends EventTarget {
     this.observer?.disconnect();
     this.observer = undefined;
     cancelAnimationFrame(this.sheetFrame);
+    this.sheetFrame = 0;
     this.stage.onscroll = null;
     this.sheetDraw = undefined;
     this.sheetMark = undefined;
@@ -522,11 +523,23 @@ export class Viewer extends EventTarget {
     const extent = (runs: [number, number][] = []) => runs.reduce((sum, [count, size]) => sum + count * size, 0);
     const spacer = document.createElement("div");
     spacer.style.cssText = `position:relative;width:${Math.max(this.stage.clientWidth, extent(view.cols) * this.zoom)}px;height:${Math.max(this.stage.clientHeight, extent(view.rows) * this.zoom)}px;`;
+    const viewportBox = document.createElement("div");
+    viewportBox.style.cssText = `position:sticky;left:0;top:0;width:${this.stage.clientWidth}px;height:${this.stage.clientHeight}px;overflow:hidden;pointer-events:none;`;
     const canvas = document.createElement("canvas");
-    canvas.style.cssText = "position:sticky;left:0;top:0;display:block";
-    spacer.append(canvas);
+    canvas.style.cssText = "display:block;will-change:transform;";
+    viewportBox.append(canvas);
+    spacer.append(viewportBox);
     this.stage.append(spacer);
-    this.stage.onscroll = () => this.scheduleSheet();
+
+    let drawnLeft = 0, drawnTop = 0, hasDrawn = false;
+    const syncPan = () => {
+      if (!hasDrawn) return;
+      canvas.style.transform = `translate3d(${drawnLeft - this.stage.scrollLeft}px, ${drawnTop - this.stage.scrollTop}px, 0)`;
+    };
+    this.stage.onscroll = () => {
+      syncPan();
+      this.scheduleSheet();
+    };
     // the matches of the sheet, over its cells; those of the tiles in view are located as they are scrolled to
     const mark = () => {
       spacer.querySelector("[data-bdf-hits]")?.remove();
@@ -550,23 +563,41 @@ export class Viewer extends EventTarget {
       }).catch((error) => this.fail(error));
     };
     this.sheetMark = () => { mark(); locate(); };
-    let lastRequest = 0;
+    let busy = false;
+    let dirty = false;
     const draw = async () => {
+      if (busy) { dirty = true; return; }
+      busy = true;
+      dirty = false;
       locate();
-      const request = ++lastRequest;
       const width = this.stage.clientWidth, height = this.stage.clientHeight;
-      if (width <= 0 || height <= 0) return;
-      const viewport = { x: this.stage.scrollLeft / this.zoom, y: this.stage.scrollTop / this.zoom, w: width / this.zoom, h: height / this.zoom };
+      if (width <= 0 || height <= 0) { busy = false; return; }
+      viewportBox.style.width = `${width}px`;
+      viewportBox.style.height = `${height}px`;
+      const reqLeft = this.stage.scrollLeft, reqTop = this.stage.scrollTop;
+      const viewport = { x: reqLeft / this.zoom, y: reqTop / this.zoom, w: width / this.zoom, h: height / this.zoom };
       try {
         const bitmap = await this.renderer.sheet(view.id, viewport, this.zoom * devicePixelRatio);
-        if (generation !== this.generation || request !== lastRequest) { bitmap.close(); return; }
+        if (generation !== this.generation) { bitmap.close(); return; }
         canvas.width = bitmap.width;
         canvas.height = bitmap.height;
         canvas.style.width = `${width}px`;
         canvas.style.height = `${height}px`;
         canvas.getContext("2d")!.drawImage(bitmap, 0, 0);
         bitmap.close();
-      } catch (error) { this.fail(error); }
+        drawnLeft = reqLeft;
+        drawnTop = reqTop;
+        hasDrawn = true;
+        syncPan();
+      } catch (error) {
+        if (generation === this.generation) this.fail(error);
+      } finally {
+        busy = false;
+        if (generation === this.generation && (dirty || drawnLeft !== this.stage.scrollLeft || drawnTop !== this.stage.scrollTop || width !== this.stage.clientWidth || height !== this.stage.clientHeight)) {
+          dirty = false;
+          this.scheduleSheet();
+        }
+      }
     };
     this.sheetDraw = draw;
     mark();

@@ -52,6 +52,11 @@ export interface PageRenderOptions extends RenderOptions {
   background?: string | null;
 }
 
+/** Device-pixel edge of one cached sheet chunk (1024×1024 RGBA = 4 MiB). */
+const SHEET_CHUNK_PX = 1024;
+/** Maximum decoded bytes kept in the per-document sheet chunk cache. */
+const SHEET_CHUNK_BUDGET = 64 * 1024 * 1024;
+
 /**
  * Renders pages, continuous flow regions and sheet regions of one document.
  *
@@ -62,6 +67,8 @@ export interface PageRenderOptions extends RenderOptions {
 export class PageRenderer {
   readonly res: ResourceCache;
   readonly renderer: CanvasRenderer;
+  private sheetChunks = new Map<string, OffscreenCanvas>();
+  private sheetChunkBytes = 0;
 
   constructor(readonly doc: BdfDocument, opts: RenderOptions = {}, fontSet?: FontFaceSet, resources: ResourceOptions = {}) {
     this.res = new ResourceCache(doc, fontSet, resources);
@@ -70,6 +77,8 @@ export class PageRenderer {
 
   /** Let the fonts and images go: the document is not drawn any more. */
   dispose(): void {
+    this.sheetChunks.clear();
+    this.sheetChunkBytes = 0;
     this.res.dispose();
   }
 
@@ -231,6 +240,10 @@ export class PageRenderer {
   }
 
   private async sheetHeld(ctx: Ctx2D, view: View, viewport: Rect, opts: PageRenderOptions, hold: ImageHold): Promise<void> {
+    if (typeof OffscreenCanvas !== "undefined" && opts.scale > 0 && typeof (ctx as unknown as { drawImage?: unknown }).drawImage === "function") {
+      await this.sheetChunked(ctx, view, viewport, opts, hold);
+      return;
+    }
     const tile = tileSize(view);
     const tx0 = Math.floor(viewport.x / tile), ty0 = Math.floor(viewport.y / tile);
     const tx1 = Math.floor((viewport.x + viewport.w - 1e-6) / tile), ty1 = Math.floor((viewport.y + viewport.h - 1e-6) / tile);
@@ -238,6 +251,83 @@ export class PageRenderer {
     await Promise.all(keys.map(([, , h]) => this.res.prepare(h, hold)));
     const region = { x: 0, y: 0, w: viewport.w * opts.scale, h: viewport.h * opts.scale };
     await this.drawSettled(ctx, opts, region, () => this.drawSheet(ctx, view, viewport, opts, keys));
+  }
+
+  private async sheetChunked(ctx: Ctx2D, view: View, viewport: Rect, opts: PageRenderOptions, hold: ImageHold): Promise<void> {
+    const s = opts.scale;
+    const ox = Math.round(viewport.x * s);
+    const oy = Math.round(viewport.y * s);
+    const pw = Math.max(1, Math.ceil(viewport.w * s));
+    const ph = Math.max(1, Math.ceil(viewport.h * s));
+    const cx0 = Math.floor(ox / SHEET_CHUNK_PX);
+    const cy0 = Math.floor(oy / SHEET_CHUNK_PX);
+    const cx1 = Math.floor((ox + pw - 1) / SHEET_CHUNK_PX);
+    const cy1 = Math.floor((oy + ph - 1) / SHEET_CHUNK_PX);
+    const bgKey = opts.background === null ? "null" : (opts.background ?? "#ffffff");
+    const scaleKey = s.toFixed(4);
+    const tile = tileSize(view);
+
+    // Determine which chunks are missing so we only prepare tiles for uncached chunks.
+    const missing: { key: string; cx: number; cy: number; rect: Rect }[] = [];
+    for (let cy = cy0; cy <= cy1; cy++) {
+      for (let cx = cx0; cx <= cx1; cx++) {
+        const key = `${view.id}|${scaleKey}|${bgKey}|${cx},${cy}`;
+        const hit = this.sheetChunks.get(key);
+        if (hit) {
+          // Refresh LRU order
+          this.sheetChunks.delete(key);
+          this.sheetChunks.set(key, hit);
+        } else {
+          missing.push({
+            key, cx, cy,
+            rect: { x: (cx * SHEET_CHUNK_PX) / s, y: (cy * SHEET_CHUNK_PX) / s, w: SHEET_CHUNK_PX / s, h: SHEET_CHUNK_PX / s },
+          });
+        }
+      }
+    }
+
+    if (missing.length > 0) {
+      const ranges: TileRange[] = missing.map(({ rect }) => ({
+        tx0: Math.floor(rect.x / tile),
+        ty0: Math.floor(rect.y / tile),
+        tx1: Math.floor((rect.x + rect.w - 1e-6) / tile),
+        ty1: Math.floor((rect.y + rect.h - 1e-6) / tile),
+      }));
+      const allKeys = tilesIn(view, ranges);
+      await Promise.all(allKeys.map(([, , h]) => this.res.prepare(h, hold)));
+
+      const chunkRegion = { x: 0, y: 0, w: SHEET_CHUNK_PX, h: SHEET_CHUNK_PX };
+      const chunkBytes = SHEET_CHUNK_PX * SHEET_CHUNK_PX * 4;
+      for (const item of missing) {
+        const chunk = new OffscreenCanvas(SHEET_CHUNK_PX, SHEET_CHUNK_PX);
+        const cctx = chunk.getContext("2d")!;
+        const tx0 = Math.floor(item.rect.x / tile), ty0 = Math.floor(item.rect.y / tile);
+        const tx1 = Math.floor((item.rect.x + item.rect.w - 1e-6) / tile), ty1 = Math.floor((item.rect.y + item.rect.h - 1e-6) / tile);
+        const keys = tilesIn(view, [{ tx0, ty0, tx1, ty1 }]);
+        await this.drawSettled(cctx, opts, chunkRegion, () => this.drawSheet(cctx, view, item.rect, opts, keys));
+        this.sheetChunks.set(item.key, chunk);
+        this.sheetChunkBytes += chunkBytes;
+        while (this.sheetChunkBytes > SHEET_CHUNK_BUDGET && this.sheetChunks.size > 1) {
+          const oldest = this.sheetChunks.keys().next().value;
+          if (!oldest) break;
+          this.sheetChunks.delete(oldest);
+          this.sheetChunkBytes -= chunkBytes;
+        }
+      }
+    }
+
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    for (let cy = cy0; cy <= cy1; cy++) {
+      for (let cx = cx0; cx <= cx1; cx++) {
+        const key = `${view.id}|${scaleKey}|${bgKey}|${cx},${cy}`;
+        const chunk = this.sheetChunks.get(key);
+        if (chunk) {
+          ctx.drawImage(chunk, cx * SHEET_CHUNK_PX - ox, cy * SHEET_CHUNK_PX - oy);
+        }
+      }
+    }
+    ctx.restore();
   }
 
   private drawSheet(ctx: Ctx2D, view: View, viewport: Rect, opts: PageRenderOptions, keys: [number, number, string][]): void {

@@ -7,6 +7,7 @@ import { PreviewController } from './previewController.js';
 export class BdfPreviewPanel {
   public static readonly viewType = 'bdf.previewPanel';
   private static panels = new Map<string, BdfPreviewPanel>();
+  private static converter?: BdfConverter;
 
   private readonly panel: vscode.WebviewPanel;
   private readonly controller: PreviewController;
@@ -17,7 +18,7 @@ export class BdfPreviewPanel {
     private readonly uri: vscode.Uri,
     viewColumn: vscode.ViewColumn
   ) {
-    const converter = new BdfConverter(context);
+    const converter = (BdfPreviewPanel.converter ??= new BdfConverter(context));
     const fileName = path.basename(uri.fsPath);
 
     this.panel = vscode.window.createWebviewPanel(
@@ -41,7 +42,7 @@ export class BdfPreviewPanel {
     const watcher = vscode.workspace.createFileSystemWatcher(
       new vscode.RelativePattern(path.dirname(uri.fsPath), path.basename(uri.fsPath))
     );
-    watcher.onDidChange(() => this.controller.loadAndSend(), null, this.disposables);
+    watcher.onDidChange(() => this.controller.scheduleReload(), null, this.disposables);
     this.disposables.push(watcher);
 
     this.panel.onDidDispose(() => this.dispose(), null, this.disposables);
